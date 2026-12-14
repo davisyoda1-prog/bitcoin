@@ -1,0 +1,39 @@
+Americoin consensus review request
+
+Please assess this proposed proof-of-work difficulty-retarget change for
+consensus safety, correctness and deployability. This is an experimental
+Bitcoin Core fork, not Bitcoin mainnet. It is not intended for real value.
+
+Base repository: https://github.com/davisyoda1-prog/bitcoin
+Base commit: 36bcd3ab932a061c99893ff4a40b581a3bd35955
+Patch: americoin-consensus-review.patch
+Patch SHA-256: 72b583a7e204b788bf66bfaa401609b34760b00b55c90f16abd998d800d2af1c
+
+The existing Americoin difficulty adjustment can overflow 256-bit arithmetic.
+The patch adds a chain-specific overflow-safe calculation. Americoin targets
+60-second blocks and adjusts every 1,440 blocks. Older and patched nodes can
+disagree, including at the first adjustment; the existing chain's current
+state and the safety of any upgrade have not been established.
+
+Please independently assess:
+- Arithmetic, overflow, rounding, target limits, compact encoding and all
+  relevant boundary cases, including permitted difficulty transitions.
+- Whether Bitcoin and other existing chains retain their intended behavior.
+- The test coverage and any additional end-to-end or adversarial tests needed.
+- Compatibility with old nodes and existing history, and a safe upgrade or
+  chain-reset plan if appropriate.
+- Other critical consensus risks you identify within the agreed scope.
+
+Please provide relevant Bitcoin consensus review experience, scope, cost,
+schedule, and a written report. A broader network and operational security
+assessment would require a separately agreed scope.
+
+Apply the patch to a clean checkout of the base commit with:
+
+    git apply --check americoin-consensus-review.patch
+    git apply americoin-consensus-review.patch
+
+The patch includes proof-of-work unit tests. Locally, the pow_tests suite
+passed, including a 512-bit arithmetic reference and synthetic interval
+boundary checks. These tests are not an independent audit and do not establish
+production readiness.

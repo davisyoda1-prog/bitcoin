@@ -1,0 +1,235 @@
+diff --git a/src/consensus/params.h b/src/consensus/params.h
+index 99096e0..abf1225 100644
+--- a/src/consensus/params.h
++++ b/src/consensus/params.h
+@@ -121,6 +121,8 @@ struct Params {
+       */
+     bool enforce_BIP94;
+     bool fPowNoRetargeting;
++    /** Use overflow-safe difficulty adjustment arithmetic. Consensus-critical. */
++    bool fPowSafeRetarget{false};
+     int64_t nPowTargetSpacing;
+     int64_t nPowTargetTimespan;
+     std::chrono::seconds PowTargetSpacing() const
+diff --git a/src/kernel/chainparams.cpp b/src/kernel/chainparams.cpp
+index 7b04bb7..25d4385 100644
+--- a/src/kernel/chainparams.cpp
++++ b/src/kernel/chainparams.cpp
+@@ -712,6 +712,7 @@ public:
+         consensus.fPowAllowMinDifficultyBlocks = false;
+         consensus.enforce_BIP94 = false;
+         consensus.fPowNoRetargeting = false;
++        consensus.fPowSafeRetarget = true;
+ 
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].bit = 28;
+         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+diff --git a/src/pow.cpp b/src/pow.cpp
+index 9a9f4e5..610c7af 100644
+--- a/src/pow.cpp
++++ b/src/pow.cpp
+@@ -11,6 +11,23 @@
+ #include <uint256.h>
+ #include <util/check.h>
+ 
++static arith_uint256 ScaleTargetSafely(const arith_uint256& target, int64_t actual_timespan, const Consensus::Params& params)
++{
++    const arith_uint256 limit = UintToArith256(params.powLimit);
++    const arith_uint256 divisor{static_cast<uint64_t>(params.nPowTargetTimespan)};
++    const arith_uint256 multiplier{static_cast<uint64_t>(actual_timespan)};
++    const arith_uint256 quotient{target / divisor};
++    const arith_uint256 remainder{target - quotient * divisor};
++
++    // Divide first, retaining the remainder, and cap before multiplying.
++    if (quotient > limit / multiplier) return limit;
++    arith_uint256 result{quotient * multiplier};
++    const arith_uint256 fraction{remainder * multiplier / divisor};
++    if (fraction > limit - result) return limit;
++    result += fraction;
++    return result;
++}
++
+ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params)
+ {
+     assert(pindexLast != nullptr);
+@@ -75,8 +92,12 @@ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nF
+         bnNew.SetCompact(pindexLast->nBits);
+     }
+ 
+-    bnNew *= nActualTimespan;
+-    bnNew /= params.nPowTargetTimespan;
++    if (params.fPowSafeRetarget) {
++        bnNew = ScaleTargetSafely(bnNew, nActualTimespan, params);
++    } else {
++        bnNew *= nActualTimespan;
++        bnNew /= params.nPowTargetTimespan;
++    }
+ 
+     if (bnNew > bnPowLimit)
+         bnNew = bnPowLimit;
+@@ -101,8 +122,13 @@ bool PermittedDifficultyTransition(const Consensus::Params& params, int64_t heig
+         // Calculate the largest difficulty value possible:
+         arith_uint256 largest_difficulty_target;
+         largest_difficulty_target.SetCompact(old_nbits);
+-        largest_difficulty_target *= largest_timespan;
+-        largest_difficulty_target /= params.nPowTargetTimespan;
++        if (params.fPowSafeRetarget) {
++            if (largest_difficulty_target > pow_limit) return false;
++            largest_difficulty_target = ScaleTargetSafely(largest_difficulty_target, largest_timespan, params);
++        } else {
++            largest_difficulty_target *= largest_timespan;
++            largest_difficulty_target /= params.nPowTargetTimespan;
++        }
+ 
+         if (largest_difficulty_target > pow_limit) {
+             largest_difficulty_target = pow_limit;
+@@ -117,8 +143,12 @@ bool PermittedDifficultyTransition(const Consensus::Params& params, int64_t heig
+         // Calculate the smallest difficulty value possible:
+         arith_uint256 smallest_difficulty_target;
+         smallest_difficulty_target.SetCompact(old_nbits);
+-        smallest_difficulty_target *= smallest_timespan;
+-        smallest_difficulty_target /= params.nPowTargetTimespan;
++        if (params.fPowSafeRetarget) {
++            smallest_difficulty_target = ScaleTargetSafely(smallest_difficulty_target, smallest_timespan, params);
++        } else {
++            smallest_difficulty_target *= smallest_timespan;
++            smallest_difficulty_target /= params.nPowTargetTimespan;
++        }
+ 
+         if (smallest_difficulty_target > pow_limit) {
+             smallest_difficulty_target = pow_limit;
+diff --git a/src/test/pow_tests.cpp b/src/test/pow_tests.cpp
+index 5200e18..96125ca 100644
+--- a/src/test/pow_tests.cpp
++++ b/src/test/pow_tests.cpp
+@@ -10,6 +10,7 @@
+ #include <test/util/setup_common.h>
+ #include <util/chaintype.h>
+ 
++#include <boost/multiprecision/cpp_int.hpp>
+ #include <boost/test/unit_test.hpp>
+ 
+ BOOST_FIXTURE_TEST_SUITE(pow_tests, BasicTestingSetup)
+@@ -262,7 +263,7 @@ void sanity_check_chainparams(const ArgsManager& args, ChainType chain_type)
+     BOOST_CHECK(UintToArith256(consensus.powLimit) >= pow_compact);
+ 
+     // check max target * 4*nPowTargetTimespan doesn't overflow -- see pow.cpp:CalculateNextWorkRequired()
+-    if (!consensus.fPowNoRetargeting) {
++    if (!consensus.fPowNoRetargeting && !consensus.fPowSafeRetarget) {
+         arith_uint256 targ_max{UintToArith256(uint256{"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"})};
+         targ_max /= consensus.nPowTargetTimespan*4;
+         BOOST_CHECK(UintToArith256(consensus.powLimit) < targ_max);
+@@ -274,6 +275,114 @@ BOOST_AUTO_TEST_CASE(ChainParams_MAIN_sanity)
+     sanity_check_chainparams(*m_node.args, ChainType::MAIN);
+ }
+ 
++BOOST_AUTO_TEST_CASE(ChainParams_AMERICOIN_sanity)
++{
++    sanity_check_chainparams(*m_node.args, ChainType::AMERICOIN);
++    const auto params = CreateChainParams(*m_node.args, ChainType::AMERICOIN);
++    BOOST_CHECK(CheckProofOfWork(params->GenesisBlock().GetHash(), params->GenesisBlock().nBits, params->GetConsensus()));
++}
++
++BOOST_AUTO_TEST_CASE(americoin_retarget_avoids_overflow)
++{
++    const auto params = CreateChainParams(*m_node.args, ChainType::AMERICOIN);
++    const auto& consensus = params->GetConsensus();
++    CBlockIndex last;
++    last.nHeight = consensus.DifficultyAdjustmentInterval() - 1;
++    last.nTime = 500000;
++    last.nBits = params->GenesisBlock().nBits;
++
++    // The full-day and four-day products overflow with the old arithmetic.
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 86400, consensus), last.nBits);
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 345600, consensus), last.nBits);
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 21600, consensus), 0x1e3fffc0U);
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 65537, consensus), 0x1f00c22eU);
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 65538, consensus), 0x1f00c22fU);
++    BOOST_CHECK(PermittedDifficultyTransition(consensus, last.nHeight + 1, last.nBits, last.nBits));
++    BOOST_CHECK(PermittedDifficultyTransition(consensus, last.nHeight + 1, last.nBits, 0x1e3fffc0U));
++    BOOST_CHECK(!PermittedDifficultyTransition(consensus, last.nHeight + 1, last.nBits, 0x1e3fffbfU));
++
++    last.nBits = 0x1f008000;
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 65538, consensus), 0x1e6117e4U);
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 345600, consensus), 0x1f00ffffU);
++    last.nBits = 0x1d00ffff;
++    BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - 345600, consensus), 0x1d03fffcU);
++}
++
++BOOST_AUTO_TEST_CASE(americoin_retarget_interval_boundary)
++{
++    const auto params = CreateChainParams(*m_node.args, ChainType::AMERICOIN);
++    const auto& consensus = params->GetConsensus();
++    constexpr int interval{1440};
++    BOOST_REQUIRE_EQUAL(consensus.DifficultyAdjustmentInterval(), interval);
++    const unsigned int initial_bits{params->GenesisBlock().nBits};
++
++    std::vector<CBlockIndex> blocks(2 * interval);
++    for (int i = 0; i < 2 * interval; ++i) {
++        blocks[i].pprev = i ? &blocks[i - 1] : nullptr;
++        blocks[i].nHeight = i;
++        blocks[i].nTime = params->GenesisBlock().nTime + i * consensus.nPowTargetSpacing;
++        blocks[i].nBits = initial_bits;
++    }
++
++    BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[interval - 2], nullptr, consensus), initial_bits);
++    // The retarget window contains 1,439 gaps of 60 seconds, not 1,440.
++    constexpr unsigned int expected_bits{0x1f00ffd1U};
++    BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[interval - 1], nullptr, consensus), expected_bits);
++    BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[2 * interval - 1], nullptr, consensus), expected_bits);
++    BOOST_CHECK(PermittedDifficultyTransition(consensus, interval, initial_bits, expected_bits));
++
++    auto legacy_consensus = consensus;
++    legacy_consensus.fPowSafeRetarget = false;
++    BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[interval - 1], nullptr, legacy_consensus), 0x1e3da338U);
++}
++
++BOOST_AUTO_TEST_CASE(americoin_retarget_matches_wide_integer_reference)
++{
++    using boost::multiprecision::uint512_t;
++    const auto params = CreateChainParams(*m_node.args, ChainType::AMERICOIN);
++    const auto& consensus = params->GetConsensus();
++    const uint512_t limit = uint512_t{0xffff} << 224;
++    CBlockIndex last;
++    last.nHeight = consensus.DifficultyAdjustmentInterval() - 1;
++    last.nTime = 500000;
++
++    for (int i = 0; i < 1000; ++i) {
++        const unsigned int exponent{static_cast<unsigned int>(4 + m_rng.randrange(28))};
++        const uint32_t mantissa{static_cast<uint32_t>(1 + m_rng.randrange(0x7fffff))};
++        uint512_t target = uint512_t{mantissa} << (8 * (exponent - 3));
++        if (target > limit) target = limit;
++
++        const auto encode = [](const uint512_t& value) {
++            unsigned int size = (boost::multiprecision::msb(value) + 8) / 8;
++            uint32_t compact;
++            if (size <= 3) {
++                compact = value.convert_to<uint32_t>() << (8 * (3 - size));
++            } else {
++                compact = (value >> (8 * (size - 3))).convert_to<uint32_t>();
++            }
++            if (compact & 0x800000) {
++                compact >>= 8;
++                ++size;
++            }
++            return (size << 24) | compact;
++        };
++        last.nBits = encode(target);
++        const unsigned int size{last.nBits >> 24};
++        target = last.nBits & 0x7fffff;
++        if (size <= 3) {
++            target >>= 8 * (3 - size);
++        } else {
++            target <<= 8 * (size - 3);
++        }
++        const int64_t elapsed{21600 + static_cast<int64_t>(m_rng.randrange(324001))};
++        uint512_t expected = target * elapsed / consensus.nPowTargetTimespan;
++        if (expected > limit) expected = limit;
++        const uint32_t expected_bits{encode(expected)};
++        BOOST_CHECK_EQUAL(CalculateNextWorkRequired(&last, last.nTime - elapsed, consensus), expected_bits);
++        BOOST_CHECK(PermittedDifficultyTransition(consensus, last.nHeight + 1, last.nBits, expected_bits));
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(ChainParams_REGTEST_sanity)
+ {
+     sanity_check_chainparams(*m_node.args, ChainType::REGTEST);
